@@ -1,0 +1,54 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 45169c6..c8c9d5b 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,5 +1,9 @@
+ # Changelog
+ 
++## Unreleased
++
++- `getMessages` checks `limit` (an integer from 1 to 200) and `since` (a non-negative integer) before sending the request, and throws a `RangeError` for other values.
++
+ ## 0.1.1
+ 
+ - `streamHeaders` option: `stream()` sends the credential in a header (`X-Gotify-Key`, or
+diff --git a/src/client.ts b/src/client.ts
+index a77e8eb..2bd54c1 100644
+--- a/src/client.ts
++++ b/src/client.ts
+@@ -239,6 +239,12 @@ export class GotifyClient {
+ 
+   /** One page of messages, newest first. */
+   async getMessages(opts: ListMessagesOptions = {}): Promise<PagedMessages> {
++    if (opts.limit !== undefined && (!Number.isInteger(opts.limit) || opts.limit < 1 || opts.limit > 200)) {
++      throw new RangeError('gotify: limit must be 1 to 200');
++    }
++    if (opts.since !== undefined && (!Number.isInteger(opts.since) || opts.since < 0)) {
++      throw new RangeError('gotify: since must be a non-negative integer');
++    }
+     const path = opts.appId === undefined ? '/message' : `/application/${id(opts.appId)}/message`;
+     const page = await this.#json<PagedMessages>('GET', path, {
+       auth: 'client',
+diff --git a/test/client.test.mjs b/test/client.test.mjs
+index 77acef3..b3d8c1e 100644
+--- a/test/client.test.mjs
++++ b/test/client.test.mjs
+@@ -255,6 +255,18 @@ test('messages: delete variants and one page', async () => {
+   assert.deepEqual(calls.slice(1).map((x) => `${x.init.method} ${x.path}`), ['DELETE /message', 'DELETE /message/4', 'DELETE /application/2/message']);
+ });
+ 
++test('getMessages checks limit and since before sending', async () => {
++  const { fetch, calls } = fake({ 'GET /message': () => ({ paging: { size: 0, since: 0, limit: 10 }, messages: [] }) });
++  const c = new GotifyClient('https://example.com', { fetch, clientToken: 'C' });
++  for (const opts of [{ limit: 0 }, { limit: 201 }, { limit: 1.5 }, { since: -1 }, { since: 1.5 }]) {
++    await assert.rejects(c.getMessages(opts), (e) => e instanceof RangeError && /must be/.test(e.message));
++  }
++  assert.equal(calls.length, 0);
++  await c.getMessages({ limit: 1 });
++  await c.getMessages({ limit: 200 });
++  assert.deepEqual(calls.map((x) => x.query), [{ limit: '1' }, { limit: '200' }]);
++});
++
+ test('extra headers go along; the abort signal is passed to fetch', async () => {
+   const { fetch, calls } = fake({ 'GET /current/user': () => ({ id: 1, name: 'a', admin: false }) });
+   const c = new GotifyClient('https://example.com', { fetch, clientToken: 'C', headers: { 'CF-Access-Client-Id': 'id' } });
