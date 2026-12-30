@@ -164,6 +164,40 @@ test('stream gets new messages', { skip: skip || (!WebSocketImpl && 'no WebSocke
   assert.equal(s.error, undefined);
 });
 
+for (const [label, opts] of [
+  ['client token', () => ({ clientToken: clientInfo.token })],
+  ['Basic auth', () => ({ basicAuth: basic })],
+]) {
+  test(`streamHeaders: stream with the ${label} in a header`, { skip: skip || (!WebSocketImpl && 'no WebSocket') }, async () => {
+    const c = new GotifyClient(url, { ...opts(), WebSocket: WebSocketImpl, streamHeaders: true });
+    let opened = false;
+    const s = c.stream({ onOpen: () => (opened = true), reconnect: false });
+    try {
+      await waitFor(() => opened);
+      const it = s[Symbol.asyncIterator]();
+      const sent = await sender.sendMessage({ message: `header ${label}` });
+      const { value } = await it.next();
+      assert.equal(value.id, sent.id);
+    } finally {
+      s.close();
+      await s.closed;
+    }
+    assert.equal(s.error, undefined);
+  });
+}
+
+for (const [label, opts] of [
+  ['a bogus client token', { clientToken: 'Cnot-a-token' }],
+  ['wrong Basic credentials', { basicAuth: { username: 'admin', password: 'wrong-password' } }],
+]) {
+  test(`streamHeaders: ${label} ends with UnauthorizedError`, { skip: skip || (!WebSocketImpl && 'no WebSocket') }, async () => {
+    const c = new GotifyClient(url, { ...opts, WebSocket: WebSocketImpl, streamHeaders: true });
+    const s = c.stream({ reconnect: { initialDelayMs: 50, maxDelayMs: 200 } });
+    await s.closed;
+    assert.ok(s.error instanceof UnauthorizedError, String(s.error));
+  });
+}
+
 test('stream ends with UnauthorizedError when its client is deleted', { skip: skip || (!WebSocketImpl && 'no WebSocket') }, async () => {
   const tmp = await admin.createClient({ name: 'sdk-it-stream' });
   const c = new GotifyClient(url, { clientToken: tmp.token, WebSocket: WebSocketImpl });

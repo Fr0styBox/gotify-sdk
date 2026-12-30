@@ -22,6 +22,80 @@ test('stream URL: ws scheme, subpath, token encoded in the query', async () => {
   s2.close();
 });
 
+test('default: the WebSocket gets only the URL', async () => {
+  const { c, sockets } = setup({}, { headers: { 'X-Proxy': 'p' } });
+  const s = c.stream();
+  assert.deepEqual(sockets[0].args, []);
+  s.close();
+});
+
+test('streamHeaders: token in X-Gotify-Key with the custom headers, none in the URL', async () => {
+  const { c, sockets } = setup({}, { streamHeaders: true, headers: { 'CF-Access-Client-Id': 'id', 'Content-Type': 'x' } });
+  const s = c.stream();
+  assert.equal(sockets[0].url, 'wss://example.com/gotify/stream');
+  assert.deepEqual(sockets[0].args, [{ headers: { 'cf-access-client-id': 'id', 'x-gotify-key': 'C a+b/c' } }]);
+  s.close();
+});
+
+test('streamHeaders: Basic auth alone can open the stream; without the option it still needs a token', async () => {
+  const { WS, sockets } = fakeWS();
+  const { fetch } = fake({ 'GET /current/user': () => ({ id: 1, name: 'a', admin: false }) });
+  const basicAuth = { username: 'me', password: 'pw' };
+  const c = new GotifyClient('http://example.com', { fetch, basicAuth, WebSocket: WS, streamHeaders: true });
+  const s = c.stream();
+  assert.equal(sockets[0].url, 'ws://example.com/stream');
+  assert.deepEqual(sockets[0].args, [{ headers: { authorization: 'Basic ' + Buffer.from('me:pw').toString('base64') } }]);
+  s.close();
+  const plain = new GotifyClient('http://example.com', { fetch, basicAuth, WebSocket: WS });
+  assert.throws(() => plain.stream(), /needs a clientToken/);
+  const none = new GotifyClient('http://example.com', { fetch, WebSocket: WS, streamHeaders: true });
+  assert.throws(() => none.stream(), /needs a clientToken or basicAuth/);
+});
+
+test('streamHeaders: a reconnect uses the same headers and still no token in the URL', async () => {
+  const { c, sockets } = setup({ 'GET /gotify/message': () => ({ messages: [], paging: { size: 0, since: 0, limit: 1 } }) }, { streamHeaders: true });
+  const s = c.stream({ reconnect: fast, catchUp: false });
+  await until(() => sockets.length === 1);
+  sockets[0].open();
+  sockets[0].drop();
+  await until(() => sockets.length === 2);
+  assert.deepEqual(sockets[1].args, sockets[0].args);
+  assert.ok(!sockets[1].url.includes('token='));
+  s.close();
+});
+
+test('streamHeaders: the client token wins over a custom X-Gotify-Key; handshake headers are dropped', async () => {
+  const { c, sockets } = setup({}, {
+    streamHeaders: true,
+    headers: { 'X-Gotify-Key': 'other', Authorization: 'x', Host: 'h', Upgrade: 'u', 'Sec-WebSocket-Protocol': 'p' },
+  });
+  const s = c.stream();
+  assert.deepEqual(sockets[0].args, [{ headers: { authorization: 'x', 'x-gotify-key': 'C a+b/c' } }]);
+  s.close();
+});
+
+test('streamHeaders is only on for true', async () => {
+  const { c, sockets } = setup({}, { streamHeaders: 'yes' });
+  const s = c.stream();
+  assert.ok(sockets[0].url.includes('token='));
+  assert.deepEqual(sockets[0].args, []);
+  s.close();
+});
+
+test('streamHeaders: a WebSocket that rejects { headers } stops the stream with a hint', async () => {
+  class NoInit {
+    constructor(url, init) {
+      if (init !== undefined) throw new SyntaxError('bad protocol ' + url);
+    }
+  }
+  const { fetch } = fake({ 'GET /current/user': () => ({ id: 1, name: 'a', admin: false }) });
+  const c = new GotifyClient('http://example.com', { fetch, clientToken: 'C', WebSocket: NoInit, streamHeaders: true });
+  const s = c.stream();
+  await s.closed;
+  assert.match(s.error.message, /streamHeaders/);
+  assert.ok(!s.error.message.includes('example.com'));
+});
+
 test('for await yields messages in order; break closes the socket', async () => {
   const { c, sockets } = setup();
   const s = c.stream();

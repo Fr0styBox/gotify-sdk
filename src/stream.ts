@@ -2,7 +2,10 @@ import { GotifyError, UnauthorizedError, ForbiddenError } from './errors.js';
 import { sleep, type AbortSignalLike } from './http.js';
 import type { Message } from './types.js';
 
-/** The parts of a WebSocket the stream uses. The global WebSocket and the `ws` package both fit. */
+/**
+ * The parts of a WebSocket the stream uses. The global WebSocket and the `ws` package both fit.
+ * With the client's `streamHeaders` option it is constructed as `new WebSocket(url, { headers })`.
+ */
 export interface WebSocketLike {
   onopen: ((ev: unknown) => void) | null;
   onmessage: ((ev: { data: unknown }) => void) | null;
@@ -11,7 +14,16 @@ export interface WebSocketLike {
   close(code?: number, reason?: string): void;
 }
 
+/**
+ * A WebSocket constructor. With the client's `streamHeaders` option it must also accept
+ * `(url, { headers })`; one that ignores the second argument connects without the credential and
+ * keeps retrying.
+ */
 export type WebSocketCtor = new (url: string) => WebSocketLike;
+
+/** @internal */
+export type StreamInit = { headers: Record<string, string> };
+type WebSocketCtorWithInit = new (url: string, init: StreamInit) => WebSocketLike;
 
 export interface ReconnectOptions {
   /** Delay before the first retry. Default 1000 ms. Doubles each time, with jitter. */
@@ -75,6 +87,7 @@ export class GotifyStream implements AsyncIterable<Message> {
   readonly #WS: WebSocketCtor;
   readonly #opts: StreamOptions;
   readonly #hooks: StreamHooks;
+  readonly #init: StreamInit | undefined;
   readonly #reconnect: Required<ReconnectOptions> | false;
   #ws: WebSocketLike | undefined;
   #stopped = false;
@@ -96,8 +109,9 @@ export class GotifyStream implements AsyncIterable<Message> {
   #held: Message[] = [];
 
   /** @internal */
-  constructor(url: string, WS: WebSocketCtor, opts: StreamOptions, hooks: StreamHooks) {
+  constructor(url: string, WS: WebSocketCtor, opts: StreamOptions, hooks: StreamHooks, init?: StreamInit) {
     this.#url = url;
+    this.#init = init;
     this.#WS = WS;
     this.#opts = opts;
     this.#hooks = hooks;
@@ -215,11 +229,16 @@ export class GotifyStream implements AsyncIterable<Message> {
       let opened = false;
       let ws: WebSocketLike;
       try {
-        ws = new this.#WS(this.#url);
+        ws = this.#init
+          ? new (this.#WS as unknown as WebSocketCtorWithInit)(this.#url, this.#init)
+          : new this.#WS(this.#url);
       } catch (err) {
         // The runtime's message can include the URL, and with it the token. Keep only the error type.
         const kind = err instanceof Error ? err.name : typeof err;
-        this.#stop(new GotifyError(0, `gotify: cannot open WebSocket (${kind}); check the base URL`));
+        const hint = this.#init
+          ? "check the base URL, or turn off streamHeaders if this WebSocket doesn't take { headers }"
+          : 'check the base URL';
+        this.#stop(new GotifyError(0, `gotify: cannot open WebSocket (${kind}); ${hint}`));
         return resolve(false);
       }
       this.#ws = ws;

@@ -69,17 +69,36 @@ import WebSocket from 'ws';
 const gotify = new GotifyClient(url, { clientToken, WebSocket });
 ```
 
-The token goes in the stream URL as `?token=`, because browsers can't set headers on a WebSocket. Every
-other call sends it in the `X-Gotify-Key` header.
+The token goes in the stream URL as `?token=`, because browsers can't set headers on a
+WebSocket (see `streamHeaders` below for runtimes that can). Every other call sends it in the
+`X-Gotify-Key` header.
 
 In a browser on another origin, Gotify has to allow it: list the page's origin in
 `GOTIFY_SERVER_STREAM_ALLOWEDORIGINS` for the stream, and in `GOTIFY_SERVER_CORS_ALLOWORIGINS` for the
 HTTP calls, with `X-Gotify-Key` and `Content-Type` in `GOTIFY_SERVER_CORS_ALLOWHEADERS`.
 
-The `headers` option applies to HTTP calls only; a WebSocket takes nothing but a URL. Behind a proxy
-that wants its own headers (Cloudflare Access service tokens, for example), `stream()` can't get
-through, and it keeps retrying because the HTTP token check passes. Let the proxy pass `/stream`
-through, or set `reconnect: { maxAttempts }`.
+### Stream behind an auth proxy
+
+Behind a proxy that wants its own headers (Cloudflare Access service tokens, for example), or to keep
+the token out of URLs and proxy logs, set `streamHeaders: true`:
+
+```ts
+import WebSocket from 'ws';
+
+const gotify = new GotifyClient('https://push.example.com', {
+  clientToken,
+  WebSocket, // or Node 22+'s global WebSocket, or Bun's
+  streamHeaders: true,
+  headers: { 'CF-Access-Client-Id': id, 'CF-Access-Client-Secret': secret },
+});
+```
+
+The stream then opens with `new WebSocket(url, { headers })`: the `headers` option plus the token in
+`X-Gotify-Key`, or Basic auth in `Authorization` when there's no client token. The `ws` package,
+Node 22+'s global WebSocket and Bun accept that; browsers don't, so leave it off there.
+
+Without `streamHeaders`, the `headers` option applies to HTTP calls only, and behind such a proxy
+`stream()` keeps retrying because the HTTP token check passes.
 
 ## Auth
 
@@ -163,6 +182,8 @@ Every method takes an optional last argument `{ signal }` for cancelling.
 - Credentials are never sent to another host, with a fetch that honours `redirect: 'manual'` (the
   global fetch does). The client follows redirects itself and only within the server's origin; any
   other redirect is an error.
+- With `streamHeaders`, don't turn on `followRedirects` in `ws`: it would carry `X-Gotify-Key` and
+  your `headers` to wherever the server redirects.
 - Base URLs with a user name or password in them are rejected. Use `basicAuth`.
 - A base URL with a path (`https://example.com/gotify`) works for reverse proxies.
 

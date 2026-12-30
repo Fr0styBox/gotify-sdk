@@ -44,12 +44,27 @@ jobs:
       - run: npm run build
       - run: npm run typecheck
       - run: npm test
+      # npm view can lag a fresh publish by minutes. A conflict from npm publish is checked again
+      # with npm view before the step passes.
       - name: Publish
         run: |
+          set -o pipefail
           if npm view "gotify-sdk@$VERSION" version >/dev/null 2>&1; then
             echo "gotify-sdk@$VERSION is already on npm, skipping publish"
+          elif npm publish --access public 2>&1 | tee "$RUNNER_TEMP/publish.log"; then
+            echo "published gotify-sdk@$VERSION"
+          elif grep -qE 'E409|EPUBLISHCONFLICT|cannot publish over|previously published' "$RUNNER_TEMP/publish.log"; then
+            for i in 1 2 3 4 5 6; do
+              if npm view "gotify-sdk@$VERSION" version >/dev/null 2>&1; then
+                echo "gotify-sdk@$VERSION is already on npm, skipping publish"
+                exit 0
+              fi
+              sleep 20
+            done
+            echo "npm reported a conflict but gotify-sdk@$VERSION never showed up"
+            exit 1
           else
-            npm publish --access public
+            exit 1
           fi
       - name: Release notes from CHANGELOG.md
         run: |

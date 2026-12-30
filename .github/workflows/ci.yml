@@ -71,7 +71,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [18, 24]
+        node: [18, 22, 24]
     env:
       GOTIFY_URL: http://127.0.0.1:8080
       GOTIFY_ADMIN_USER: admin

@@ -29,7 +29,7 @@ const sent: Message = await sender.sendMessage(msg, { signal: AbortSignal.timeou
 // @ts-expect-error contentType is a fixed set
 const bad: SendMessage = { message: 'x', extras: { 'client::display': { contentType: 'text/html' } } };
 
-const c = new GotifyClient('https://example.com/gotify/', { clientToken: 'C123', basicAuth: { username: 'admin', password: 'pw' } });
+const c = new GotifyClient('https://example.com/gotify/', { clientToken: 'C123', basicAuth: { username: 'admin', password: 'pw' }, streamHeaders: true });
 const page: PagedMessages = await c.getMessages({ limit: 50 });
 for await (const m of c.messages({ appId: 1 })) void m.priority;
 

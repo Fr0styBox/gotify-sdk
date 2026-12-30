@@ -25,8 +25,9 @@ export function fake(routes = {}) {
 export function fakeWS() {
   const sockets = [];
   class WS {
-    constructor(url) {
+    constructor(url, ...rest) {
       this.url = url;
+      this.args = rest;
       this.onopen = this.onmessage = this.onerror = this.onclose = null;
       this.closedWith = undefined;
       sockets.push(this);

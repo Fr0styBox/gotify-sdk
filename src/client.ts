@@ -11,7 +11,7 @@ import {
   type Query,
   type ResponseLike,
 } from './http.js';
-import { GotifyStream, type StreamOptions, type WebSocketCtor } from './stream.js';
+import { GotifyStream, type StreamInit, type StreamOptions, type WebSocketCtor } from './stream.js';
 import type {
   Application,
   ApplicationParams,
@@ -46,10 +46,18 @@ export interface GotifyClientOptions {
   /** Defaults to the global WebSocket (Node 22+, Deno, Bun, browsers). On Node 18 and 20 pass one, e.g. from `ws`. */
   WebSocket?: WebSocketCtor | undefined;
   /**
-   * Extra headers for every HTTP request, e.g. for an auth proxy in front of Gotify. They are not
-   * sent on the `stream()` WebSocket, which can only carry a URL.
+   * Extra headers for every HTTP request, e.g. for an auth proxy in front of Gotify. They reach the
+   * `stream()` WebSocket only with `streamHeaders: true`.
    */
   headers?: Record<string, string> | undefined;
+  /**
+   * Open `stream()` with headers instead of a token in the URL: the credential goes in
+   * `X-Gotify-Key` (or `Authorization` for Basic auth) together with the `headers` option, so the
+   * stream works behind an auth proxy and the token stays out of URLs and proxy logs. The
+   * WebSocket is constructed as `new WebSocket(url, { headers })`, which the `ws` package, Node 22+'s
+   * global WebSocket and Bun accept. Browsers don't; leave this off there. Default false.
+   */
+  streamHeaders?: boolean | undefined;
 }
 
 export interface CallOptions {
@@ -105,7 +113,7 @@ const ERROR_BODY_KEEP = 64 * 1024;
  * A client for the Gotify server API. Works with Gotify 3 and, for the parts that exist there, 2.x.
  *
  * Tokens go in the `X-Gotify-Key` header. The only place a token is put in a URL is `stream()`,
- * because browsers can't set headers on a WebSocket.
+ * because browsers can't set headers on a WebSocket. With `streamHeaders: true` it goes in a header there too.
  */
 export class GotifyClient {
   /** The normalized base URL, without a trailing slash. */
@@ -116,6 +124,7 @@ export class GotifyClient {
   readonly #basic: string | undefined;
   readonly #headers: Record<string, string>;
   readonly #WebSocket: WebSocketCtor | undefined;
+  readonly #streamHeaders: boolean;
 
   constructor(baseURL: string, options: GotifyClientOptions = {}) {
     this.baseURL = parseBaseURL(baseURL);
@@ -138,6 +147,7 @@ export class GotifyClient {
       if (v !== undefined) this.#headers[k.toLowerCase()] = v;
     }
     this.#WebSocket = options.WebSocket;
+    this.#streamHeaders = options.streamHeaders === true;
   }
 
   // ---- HTTP core
@@ -282,20 +292,40 @@ export class GotifyClient {
   /**
    * Opens the `/stream` WebSocket and returns a stream of new messages: iterate it with `for await`,
    * or pass `onMessage`. Reconnects with backoff until closed, aborted, or the token is rejected.
-   * Needs a client token, which goes in the URL as `?token=` since browsers can't set WebSocket headers.
+   * Needs a client token, which goes in the URL as `?token=`, since browsers can't set WebSocket headers.
+   * With `streamHeaders: true` it goes in a header instead, and Basic auth works too.
    */
   stream(opts: StreamOptions = {}): GotifyStream {
-    if (!this.#clientToken) throw new TypeError('gotify: stream() needs a clientToken');
+    if (!this.#clientToken && !(this.#streamHeaders && this.#basic)) {
+      throw new TypeError(
+        this.#streamHeaders ? 'gotify: stream() needs a clientToken or basicAuth' : 'gotify: stream() needs a clientToken',
+      );
+    }
     const WS = this.#WebSocket ?? (globalThis as unknown as { WebSocket?: WebSocketCtor }).WebSocket;
     if (typeof WS !== 'function') {
       throw new TypeError('gotify: no global WebSocket (Node 18 and 20 have none); pass the WebSocket option, e.g. from the ws package');
     }
-    const url = this.baseURL.replace(/^http/, 'ws') + `/stream?token=${encodeURIComponent(this.#clientToken)}`;
+    const base = this.baseURL.replace(/^http/, 'ws') + '/stream';
+    let url: string;
+    let init: StreamInit | undefined;
+    if (this.#streamHeaders) {
+      url = base;
+      const headers: Record<string, string> = { ...this.#headers };
+      // Leave the handshake headers to the WebSocket.
+      for (const k of Object.keys(headers)) {
+        if (['content-type', 'host', 'connection', 'upgrade'].includes(k) || k.startsWith('sec-websocket-')) delete headers[k];
+      }
+      if (this.#clientToken) headers['x-gotify-key'] = this.#clientToken;
+      else headers['authorization'] = this.#basic as string;
+      init = { headers };
+    } else {
+      url = base + `?token=${encodeURIComponent(this.#clientToken as string)}`;
+    }
     return new GotifyStream(url, WS, opts, {
       check: (signal) => this.currentUser(signal === undefined ? {} : { signal }).then(() => undefined),
       since: (lastId, signal) => this.#newerThan(lastId, signal),
       latestId: (signal) => this.getMessages({ limit: 1, signal }).then((p) => p.messages[0]?.id ?? 0),
-    });
+    }, init);
   }
 
   /** Messages with an ID above lastId, oldest first, at most 1000. @internal */

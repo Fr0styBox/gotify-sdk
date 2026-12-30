@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.1
+
+- `streamHeaders` option: `stream()` sends the credential in a header (`X-Gotify-Key`, or
+  `Authorization` for Basic auth) together with the `headers` option, instead of `?token=` in the
+  URL. This gets the stream through auth proxies such as Cloudflare Access and keeps the token out of
+  URLs and proxy logs. Works with the `ws` package, Node 22+'s global WebSocket and Bun; off by
+  default, since browsers can't set WebSocket headers. Checked against Gotify 3.2.0 with `ws` and
+  Node's global WebSocket.
+- With `streamHeaders`, `stream()` also works with Basic auth alone.
+- Release: a conflict from `npm publish` is checked again with `npm view`, so a slow registry can't
+  fail a release that already went out.
+
 ## 0.1.0
 
 First release. Written against Gotify 3.2.0.
