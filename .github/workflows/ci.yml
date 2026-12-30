@@ -1,13 +1,102 @@
 name: CI
 
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  placeholder:
-    runs-on: ubuntu-latest
+  test:
+    name: ${{ matrix.os }} / node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        node: [18, 20, 22, 24]
+        include:
+          - os: windows-latest
+            node: 22
     steps:
-      - run: echo "The full workflow comes with the code."
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck
+      - run: npm test
+
+  deno-bun:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - uses: oven-sh/setup-bun@v2
+      - run: npm ci
+      - run: npm run build
+      - name: smoke test
+        run: |
+          deno run scripts/smoke.mjs
+          bun scripts/smoke.mjs
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm pack --dry-run
+      - run: npx --yes publint@0.3 --strict
+      - run: npx --yes @arethetypeswrong/cli@0.18 --pack .
+
+  integration:
+    name: integration / node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [18, 24]
+    env:
+      GOTIFY_URL: http://127.0.0.1:8080
+      GOTIFY_ADMIN_USER: admin
+      GOTIFY_VERSION: 3.2.0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Start Gotify
+        run: |
+          pass=$(openssl rand -hex 16)
+          echo "::add-mask::$pass"
+          umask 077
+          printf '%s' "$pass" > "$RUNNER_TEMP/pass"
+          printf 'GOTIFY_DEFAULTUSER_PASS=%s\n' "$pass" > "$RUNNER_TEMP/gotify.env"
+          for i in 1 2 3; do docker pull -q gotify/server:3.2.0 && break; [ "$i" = 3 ] && exit 1; sleep 15; done
+          docker run -d --name gotify -p 127.0.0.1:8080:80 --env-file "$RUNNER_TEMP/gotify.env" gotify/server:3.2.0
+          rm "$RUNNER_TEMP/gotify.env"
+          for i in $(seq 1 60); do curl -fs -o /dev/null http://127.0.0.1:8080/health && break; sleep 1; done
+          curl -fsS http://127.0.0.1:8080/version
+      - run: npm ci
+      - run: npm run build
+      - name: Integration tests
+        run: GOTIFY_ADMIN_PASS=$(cat "$RUNNER_TEMP/pass") npm run test:integration
+      - name: Gotify logs
+        if: failure()
+        run: docker logs gotify 2>&1 | grep -iv 'pass\|token' | tail -100

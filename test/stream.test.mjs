@@ -1,0 +1,332 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { GotifyClient, UnauthorizedError, GotifyError } from 'gotify-sdk';
+import { fake, fakeWS, gotifyError, json, msg, tick, until } from './helpers.mjs';
+
+const fast = { initialDelayMs: 5, maxDelayMs: 20 };
+
+function setup(routes = {}, clientOpts = {}) {
+  const { WS, sockets } = fakeWS();
+  const { fetch, calls } = fake({ 'GET /gotify/current/user': () => ({ id: 1, name: 'a', admin: false }), ...routes });
+  const c = new GotifyClient('https://example.com/gotify/', { fetch, clientToken: 'C a+b/c', WebSocket: WS, ...clientOpts });
+  return { c, sockets, calls };
+}
+
+test('stream URL: ws scheme, subpath, token encoded in the query', async () => {
+  const { c, sockets } = setup();
+  const s = c.stream();
+  assert.equal(sockets[0].url, 'wss://example.com/gotify/stream?token=C%20a%2Bb%2Fc');
+  s.close();
+  const plain = new GotifyClient('http://example.com', { fetch() {}, clientToken: 'C', WebSocket: fakeWS().WS });
+  const s2 = plain.stream();
+  s2.close();
+});
+
+test('for await yields messages in order; break closes the socket', async () => {
+  const { c, sockets } = setup();
+  const s = c.stream();
+  const got = [];
+  const loop = (async () => {
+    for await (const m of s) {
+      got.push(m.id);
+      if (got.length === 3) break;
+    }
+  })();
+  await until(() => sockets.length === 1);
+  sockets[0].open();
+  sockets[0].send(msg(1));
+  sockets[0].send(new TextEncoder().encode(JSON.stringify(msg(2))));
+  sockets[0].send('not json');
+  sockets[0].send(msg(3));
+  await loop;
+  assert.deepEqual(got, [1, 2, 3]);
+  assert.equal(sockets[0].closedWith, 1000);
+  await s.closed;
+  assert.equal(s.error, undefined);
+});
+
+test('onMessage callback, close() ends it cleanly', async () => {
+  const { c, sockets } = setup();
+  const got = [];
+  let opens = 0;
+  const s = c.stream({ onMessage: (m) => got.push(m.id), onOpen: () => opens++ });
+  sockets[0].open();
+  sockets[0].send(msg(10));
+  sockets[0].send(msg(11));
+  assert.deepEqual(got, [10, 11]);
+  assert.equal(opens, 1);
+  s.close();
+  s.close();
+  await s.closed;
+  assert.equal(sockets[0].closedWith, 1000);
+});
+
+test('a throwing onMessage does not kill the stream', async () => {
+  const { c, sockets } = setup();
+  const got = [];
+  const s = c.stream({
+    onMessage: (m) => {
+      got.push(m.id);
+      throw new Error('boom');
+    },
+  });
+  sockets[0].open();
+  sockets[0].send(msg(1));
+  sockets[0].send(msg(2));
+  assert.deepEqual(got, [1, 2]);
+  s.close();
+});
+
+test('reconnects with backoff after a drop and catches up on missed messages', async () => {
+  const empty = { paging: { size: 0, since: 0, limit: 1 }, messages: [] };
+  const missed = { paging: { size: 3, since: 0, limit: 200 }, messages: [msg(8), msg(7), msg(6), msg(5)] };
+  const { c, sockets, calls } = setup({ 'GET /gotify/message': [() => empty, () => missed] });
+  const reconnects = [];
+  const got = [];
+  const s = c.stream({ reconnect: fast, onReconnect: (i) => reconnects.push(i), onMessage: (m) => got.push(m.id) });
+  sockets[0].open();
+  sockets[0].send(msg(5));
+  sockets[0].drop();
+  await until(() => sockets.length === 2);
+  sockets[1].open();
+  // 8 arrives live while catch-up is in flight; it must come once, after 6 and 7.
+  sockets[1].send(msg(8));
+  await until(() => got.length === 4);
+  sockets[1].send(msg(9));
+  assert.deepEqual(got, [5, 6, 7, 8, 9]);
+  assert.equal(reconnects[0].attempt, 1);
+  assert.ok(reconnects[0].delayMs >= 2 && reconnects[0].delayMs <= 5);
+  assert.ok(calls.some((x) => x.path === '/gotify/message' && x.query.limit === '200'));
+  s.close();
+});
+
+test('catchUp: false skips the catch-up request', async () => {
+  const { c, sockets, calls } = setup();
+  const s = c.stream({ reconnect: fast, catchUp: false, onMessage() {} });
+  sockets[0].open();
+  sockets[0].send(msg(1));
+  sockets[0].drop();
+  await until(() => sockets.length === 2);
+  sockets[1].open();
+  await tick(10);
+  assert.ok(!calls.some((x) => x.path === '/gotify/message'));
+  s.close();
+});
+
+test('a rejected token stops the stream with UnauthorizedError instead of retrying forever', async () => {
+  const { c, sockets } = setup({ 'GET /gotify/current/user': gotifyError(401, 'you need to provide a valid access token') });
+  let reported;
+  const s = c.stream({ reconnect: fast, onError: (e) => (reported = e) });
+  const it = s[Symbol.asyncIterator]();
+  const next = it.next();
+  sockets[0].fail();
+  await assert.rejects(next, (e) => e instanceof UnauthorizedError);
+  await s.closed;
+  assert.ok(s.error instanceof UnauthorizedError);
+  assert.equal(reported, s.error);
+  assert.equal(sockets.length, 1);
+  assert.deepEqual(await it.next(), { value: undefined, done: true });
+});
+
+test('a failed handshake with a good token retries; maxAttempts gives up', async () => {
+  const { c, sockets } = setup();
+  const s = c.stream({ reconnect: { ...fast, maxAttempts: 2 } });
+  const loop = (async () => {
+    for await (const _ of s);
+  })();
+  sockets[0].fail();
+  await until(() => sockets.length === 2);
+  sockets[1].fail();
+  await until(() => sockets.length === 3);
+  sockets[2].fail();
+  await assert.rejects(loop, (e) => e instanceof GotifyError && /2 times/.test(e.message));
+});
+
+test('a network error on the token check is retried, not fatal', async () => {
+  const { c, sockets } = setup({ 'GET /gotify/current/user': [() => Promise.reject(new TypeError('fetch failed')), () => ({ id: 1 })] });
+  const s = c.stream({ reconnect: fast });
+  sockets[0].fail();
+  await until(() => sockets.length === 2);
+  assert.equal(s.error, undefined);
+  s.close();
+});
+
+test('reconnect: false ends after the first disconnect', async () => {
+  const { c, sockets } = setup();
+  const s = c.stream({ reconnect: false });
+  const got = [];
+  const loop = (async () => {
+    for await (const m of s) got.push(m.id);
+  })();
+  sockets[0].open();
+  sockets[0].send(msg(1));
+  sockets[0].drop(1001);
+  await loop;
+  assert.deepEqual(got, [1]);
+  assert.equal(sockets.length, 1);
+});
+
+test('abort signal closes the stream, while connected or while waiting to retry', async () => {
+  const { c, sockets } = setup();
+  const ac = new AbortController();
+  const s = c.stream({ signal: ac.signal, reconnect: { initialDelayMs: 10_000 } });
+  const loop = (async () => {
+    for await (const _ of s);
+  })();
+  sockets[0].open();
+  ac.abort();
+  await loop;
+  assert.equal(sockets[0].closedWith, 1000);
+
+  const ac2 = new AbortController();
+  const s2 = c.stream({ signal: ac2.signal, reconnect: { initialDelayMs: 10_000 } });
+  sockets[1].open();
+  sockets[1].drop();
+  await tick(5);
+  ac2.abort();
+  await s2.closed;
+  assert.equal(sockets.length, 2);
+
+  const ac3 = new AbortController();
+  ac3.abort();
+  const s3 = c.stream({ signal: ac3.signal });
+  await s3.closed;
+  assert.equal(sockets.length, 2);
+});
+
+test('close() while still connecting', async () => {
+  const { c, sockets } = setup();
+  const s = c.stream();
+  s.close();
+  await s.closed;
+  assert.equal(sockets[0].closedWith, 1000);
+});
+
+test('only one loop may iterate a stream', async () => {
+  const { c } = setup();
+  const s = c.stream();
+  s[Symbol.asyncIterator]();
+  assert.throws(() => s[Symbol.asyncIterator](), /one loop/);
+  s.close();
+});
+
+test('stream() needs a client token and a WebSocket', () => {
+  const ws = fakeWS().WS;
+  assert.throws(() => new GotifyClient('https://example.com', { fetch() {}, appToken: 'A', WebSocket: ws }).stream(), /clientToken/);
+  const saved = globalThis.WebSocket;
+  try {
+    globalThis.WebSocket = undefined;
+    assert.throws(() => new GotifyClient('https://example.com', { fetch() {}, clientToken: 'C' }).stream(), /WebSocket option/);
+  } finally {
+    globalThis.WebSocket = saved;
+  }
+});
+
+test('a WebSocket constructor that throws stops the stream with an error', async () => {
+  class Bad {
+    constructor() {
+      throw new SyntaxError('bad url');
+    }
+  }
+  const c = new GotifyClient('https://example.com', { fetch: async () => json({}), clientToken: 'C', WebSocket: Bad });
+  const s = c.stream();
+  await s.closed;
+  assert.match(s.error.message, /cannot open WebSocket \(SyntaxError\)/);
+});
+
+test('the WebSocket constructor error never carries the token', async () => {
+  class Leaky {
+    constructor(url) {
+      throw new SyntaxError(`Failed to construct 'WebSocket': The URL '${url}' is invalid.`);
+    }
+  }
+  const c = new GotifyClient('https://example.com', { fetch: async () => json({}), clientToken: 'Csecret', WebSocket: Leaky });
+  let reported;
+  const s = c.stream({ onError: (e) => (reported = e) });
+  await s.closed;
+  assert.ok(!String(s.error.message).includes('Csecret'));
+  assert.equal(s.error.cause, undefined);
+  assert.equal(reported, s.error);
+});
+
+test('error is read only', async () => {
+  const { c } = setup();
+  const s = c.stream();
+  assert.throws(() => {
+    s.error = new Error('x');
+  }, TypeError);
+  s.close();
+});
+
+test('the abort listener on the caller signal is removed when the stream closes', async () => {
+  const { c } = setup();
+  const added = [];
+  const removed = [];
+  const signal = {
+    aborted: false,
+    addEventListener: (type, fn) => added.push([type, fn]),
+    removeEventListener: (type, fn) => removed.push([type, fn]),
+  };
+  const s = c.stream({ signal });
+  assert.equal(added.length, 1);
+  s.close();
+  await s.closed;
+  assert.equal(removed.length, 1);
+  assert.equal(removed[0][0], 'abort');
+  assert.equal(removed[0][1], added[0][1]);
+});
+
+test('messages missed during the first outage are caught up, anchored on the newest ID at open', async () => {
+  const pages = [
+    { paging: { size: 1, since: 0, limit: 1 }, messages: [msg(3)] },
+    { paging: { size: 2, since: 0, limit: 200 }, messages: [msg(5), msg(4), msg(3), msg(2)] },
+  ];
+  const { c, sockets, calls } = setup({ 'GET /gotify/message': [() => pages[0], () => pages[1]] });
+  const got = [];
+  const s = c.stream({ reconnect: fast, onMessage: (m) => got.push(m.id) });
+  sockets[0].open();
+  await until(() => calls.some((x) => x.path === '/gotify/message'));
+  assert.equal(calls.find((x) => x.path === '/gotify/message').query.limit, '1');
+  sockets[0].drop();
+  await until(() => sockets.length === 2);
+  sockets[1].open();
+  await until(() => got.length === 2);
+  assert.deepEqual(got, [4, 5]);
+  s.close();
+});
+
+test('overlapping catch-ups deliver each message once and in order', async () => {
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const missed = { paging: { size: 2, since: 0, limit: 200 }, messages: [msg(7), msg(6), msg(5)] };
+  const empty = { paging: { size: 0, since: 0, limit: 1 }, messages: [] };
+  let n = 0;
+  const { c, sockets } = setup({
+    'GET /gotify/message': async () => {
+      n++;
+      if (n === 1) return empty; // seed on first open
+      if (n === 2) {
+        await gate; // the first catch-up hangs until the second one is done
+        return missed;
+      }
+      return missed;
+    },
+  });
+  const got = [];
+  const s = c.stream({ reconnect: fast, onMessage: (m) => got.push(m.id) });
+  sockets[0].open();
+  sockets[0].send(msg(5));
+  sockets[0].drop();
+  await until(() => sockets.length === 2);
+  sockets[1].open(); // catch-up 1 starts and stalls
+  sockets[1].send(msg(6)); // held
+  sockets[1].drop();
+  await until(() => sockets.length === 3);
+  sockets[2].open(); // catch-up 2
+  await until(() => got.length === 3);
+  release();
+  await tick(10);
+  sockets[2].send(msg(8));
+  assert.deepEqual(got, [5, 6, 7, 8]);
+  s.close();
+});

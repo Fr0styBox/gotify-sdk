@@ -1,0 +1,60 @@
+{
+  "name": "gotify-sdk",
+  "version": "0.1.0",
+  "description": "Typed client for the Gotify push notification server API, written for Gotify 3. Send, list and stream messages, manage apps, clients and users. Zero dependencies.",
+  "keywords": [
+    "gotify",
+    "push",
+    "notifications",
+    "websocket",
+    "self-hosted",
+    "api-client",
+    "typescript"
+  ],
+  "license": "MIT",
+  "author": "happyx94",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/happyx94/gotify-sdk.git"
+  },
+  "homepage": "https://github.com/happyx94/gotify-sdk#readme",
+  "bugs": {
+    "url": "https://github.com/happyx94/gotify-sdk/issues"
+  },
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/cjs/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "CHANGELOG.md"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/test.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/types/tsconfig.json && tsc -p test/types/tsconfig.nodom.json",
+    "prepack": "node scripts/build.mjs",
+    "test:integration": "node --test integration/gotify.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "~5.7.0",
+    "ws": "^8.18.0"
+  }
+}
